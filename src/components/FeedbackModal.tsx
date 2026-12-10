@@ -6,7 +6,7 @@ import { Check, Copy, Mail, Sparkles, X } from "lucide-react";
 /**
  * Replace with your preferred contact email before sharing publicly.
  */
-export const CONTACT_EMAIL = "[YOUR EMAIL]";
+export const CONTACT_EMAIL = "parshant90347@gmail.com";
 
 interface FeedbackModalProps {
   open: boolean;
