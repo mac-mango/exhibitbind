@@ -16,6 +16,7 @@ interface HeaderProps {
   isLoadingSample: boolean;
   onLoadSample: () => void;
   onClearAll: () => void;
+  onOpenFeedback: () => void;
 }
 
 export function Header({
@@ -23,6 +24,7 @@ export function Header({
   isLoadingSample,
   onLoadSample,
   onClearAll,
+  onOpenFeedback,
 }: HeaderProps) {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -174,6 +176,16 @@ export function Header({
               </div>
             )}
           </div>
+
+          {/* Subtle Feedback / Pro Access CTA */}
+          <button
+            id="header-feedback-cta"
+            type="button"
+            onClick={onOpenFeedback}
+            className="hidden xl:inline-flex items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#475569] transition-colors hover:bg-[#F1F5F9] hover:text-[#1B365D] cursor-pointer"
+          >
+            Feedback / Pro Access
+          </button>
 
           {/* Load Sample Case Button */}
           <button

@@ -20,7 +20,11 @@ import {
   type BinderEstimate,
   type CompileResult,
 } from "@/lib/types";
-import { formatBatesNumber, formatFileSize } from "@/lib/pdf";
+import {
+  formatBatesNumber,
+  formatBatesRange,
+  formatFileSize,
+} from "@/lib/pdf";
 
 interface ConfigSidebarProps {
   config: BinderConfig;
@@ -643,16 +647,8 @@ export function ConfigSidebar({
                       <span className="block text-[10px] font-semibold uppercase tracking-wider text-[#8A6A2C]">
                         Live Stamp Preview
                       </span>
-                      <div className="mt-1 flex items-center justify-between gap-2 font-mono text-xs font-semibold text-[#0F172A]">
-                        <span>{sampleStartBates}</span>
-                        {sampleEndBates !== sampleStartBates && (
-                          <>
-                            <span className="text-[#8A6A2C]" aria-hidden="true">
-                              →
-                            </span>
-                            <span>{sampleEndBates}</span>
-                          </>
-                        )}
+                      <div className="mt-1 font-mono text-xs font-semibold text-[#0F172A]">
+                        {formatBatesRange(sampleStartBates, sampleEndBates)}
                       </div>
                     </div>
                   </div>
@@ -678,12 +674,16 @@ export function ConfigSidebar({
                 <span className="block text-[10px] font-medium uppercase tracking-wider text-[#64748B]">
                   Bates Range
                 </span>
-                <span className="mt-0.5 block truncate font-mono text-[11px] font-semibold text-[#1B365D]">
-                  {estimate.batesStart && estimate.batesEnd
-                    ? estimate.batesStart === estimate.batesEnd
-                      ? estimate.batesStart
-                      : `${estimate.batesStart}–${estimate.batesEnd}`
-                    : "Disabled"}
+                <span
+                  id="sidebar-bates-range"
+                  className="mt-0.5 block truncate font-mono text-[11px] font-semibold text-[#1B365D]"
+                  title={
+                    formatBatesRange(estimate.batesStart, estimate.batesEnd) ??
+                    "Disabled"
+                  }
+                >
+                  {formatBatesRange(estimate.batesStart, estimate.batesEnd) ??
+                    "Disabled"}
                 </span>
               </div>
             </div>

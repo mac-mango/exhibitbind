@@ -19,7 +19,11 @@ import type {
   ExhibitItem,
   ExhibitLabelStyle,
 } from "@/lib/types";
-import { formatExhibitLabel, formatFileSize } from "@/lib/pdf";
+import {
+  formatBatesRange,
+  formatExhibitLabel,
+  formatFileSize,
+} from "@/lib/pdf";
 
 interface ExhibitRowProps {
   exhibit: ExhibitItem;
@@ -93,12 +97,10 @@ export function ExhibitRow({
       : `pp. ${tocEntry.startPage}–${tocEntry.endPage}`
     : `${exhibit.pageCount} ${exhibit.pageCount === 1 ? "p." : "pp."}`;
 
-  const batesRangeText =
-    tocEntry?.batesStart && tocEntry?.batesEnd
-      ? tocEntry.batesStart === tocEntry.batesEnd
-        ? tocEntry.batesStart
-        : `${tocEntry.batesStart} – ${tocEntry.batesEnd}`
-      : null;
+  const batesRangeText = formatBatesRange(
+    tocEntry?.batesStart,
+    tocEntry?.batesEnd,
+  );
 
   return (
     <li
@@ -176,8 +178,8 @@ export function ExhibitRow({
 
         {/* Exhibit Badge + Editable Title + File Metadata */}
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex shrink-0 items-center rounded border border-[#E8DCC4] bg-[#FAF6EE] px-2 py-0.5 font-serif text-xs font-semibold tracking-tight text-[#8A6A2C]">
+          <div className="flex items-start gap-2">
+            <span className="mt-0.5 inline-flex shrink-0 items-center rounded border border-[#E8DCC4] bg-[#FAF6EE] px-2 py-0.5 font-serif text-xs font-semibold tracking-tight text-[#8A6A2C]">
               {exhibitLabel}
             </span>
 
@@ -228,13 +230,13 @@ export function ExhibitRow({
                 id={`edit-title-trigger-${exhibit.id}`}
                 type="button"
                 onClick={startEditing}
-                title="Click to rename exhibit"
-                className="group/title inline-flex max-w-full items-center gap-1.5 rounded px-1 -mx-1 py-0.5 text-left transition-colors hover:bg-[#F1F5F9] cursor-pointer"
+                title={`${exhibit.title} (click to rename)`}
+                className="group/title inline-flex min-w-0 max-w-full items-start gap-1.5 rounded px-1 -mx-1 py-0.5 text-left transition-colors hover:bg-[#F1F5F9] cursor-pointer"
               >
-                <span className="truncate text-sm font-semibold text-[#0F172A]">
+                <span className="line-clamp-2 break-words text-sm font-semibold leading-snug text-[#0F172A]">
                   {exhibit.title}
                 </span>
-                <Pencil className="h-3 w-3 shrink-0 text-[#94A3B8] opacity-60 transition-opacity group-hover/title:opacity-100 group-hover/title:text-[#1B365D]" />
+                <Pencil className="mt-0.5 h-3 w-3 shrink-0 text-[#94A3B8] opacity-60 transition-opacity group-hover/title:opacity-100 group-hover/title:text-[#1B365D]" />
               </button>
             )}
           </div>

@@ -25,6 +25,7 @@ import {
   PdfPreviewPane,
   type CompiledSnapshotMeta,
 } from "./PdfPreviewPane";
+import { FeedbackModal } from "./FeedbackModal";
 
 function revokeThumbnails(items: ExhibitItem[]) {
   for (const item of items) {
@@ -43,6 +44,8 @@ export function ExhibitBindWorkspace() {
   const [compiledMeta, setCompiledMeta] = useState<CompiledSnapshotMeta | null>(
     null,
   );
+  const [compileVersion, setCompileVersion] = useState(0);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [isCompiling, setIsCompiling] = useState(false);
   const [progress, setProgress] = useState<CompileProgress | null>(null);
@@ -99,6 +102,7 @@ export function ExhibitBindWorkspace() {
       if (targetExhibits.length === 0) return;
 
       const seq = ++compileSeqRef.current;
+      setCompileVersion(seq);
       setIsCompiling(true);
       setErrorMessage(null);
       setProgress({
@@ -311,6 +315,7 @@ export function ExhibitBindWorkspace() {
         isLoadingSample={isLoadingSample}
         onLoadSample={handleLoadSampleCase}
         onClearAll={handleClearAll}
+        onOpenFeedback={() => setFeedbackOpen(true)}
       />
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
@@ -377,6 +382,7 @@ export function ExhibitBindWorkspace() {
                   estimate={estimate}
                   compileResult={compileResult}
                   compiledMeta={compiledMeta}
+                  compileVersion={compileVersion}
                   pdfBlobUrl={pdfBlobUrl}
                   isDirty={isDirty}
                   isCompiling={isCompiling}
@@ -404,20 +410,42 @@ export function ExhibitBindWorkspace() {
       </main>
 
       <footer className="mt-auto border-t border-[#E2E6EC] bg-white/80">
-        <div className="mx-auto flex max-w-[1440px] flex-col sm:flex-row items-center justify-between gap-2 px-4 py-3.5 text-xs text-[#64748B] sm:px-6 lg:px-8">
+        <div className="mx-auto flex max-w-[1440px] flex-col md:flex-row items-center justify-between gap-2.5 px-4 py-3.5 text-xs text-[#64748B] sm:px-6 lg:px-8">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="h-3.5 w-3.5 text-[#166534]" />
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#166534]" />
             <span>
               <strong className="font-medium text-[#334155]">ExhibitBind</strong>{" "}
               processes all files strictly inside your browser memory. Zero files are
               ever uploaded.
             </span>
           </div>
-          <span className="font-mono text-[11px] text-[#94A3B8]">
-            Client-Side PDF Engine · US Letter &amp; A4
-          </span>
+
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs">
+            <span className="text-[#64748B]">
+              Need custom court templates or firm features?{" "}
+              <button
+                id="footer-feedback-cta"
+                type="button"
+                onClick={() => setFeedbackOpen(true)}
+                className="font-semibold text-[#1B365D] underline decoration-[#CBD5E1] underline-offset-2 transition-colors hover:decoration-[#1B365D] cursor-pointer"
+              >
+                Feedback / Pro Access
+              </button>
+            </span>
+            <span className="hidden sm:inline text-[#CBD5E1]" aria-hidden="true">
+              ·
+            </span>
+            <span className="font-mono text-[11px] text-[#94A3B8]">
+              US Letter &amp; A4
+            </span>
+          </div>
         </div>
       </footer>
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+      />
     </div>
   );
 }

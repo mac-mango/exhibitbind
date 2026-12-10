@@ -25,6 +25,7 @@ import {
   detectFileKind,
   estimateBinder,
   formatBatesNumber,
+  formatBatesRange,
   formatExhibitLabel,
   formatExhibitShortTag,
   formatFileSize,
@@ -471,6 +472,91 @@ describe("core PDF binder compilation engine", () => {
       const expectedTargetPage = allPages[result.entries[i].startPage - 1];
       expect(visitedDestRefs[i + 2].toString()).toBe(
         expectedTargetPage.ref.toString(),
+      );
+    }
+  });
+
+  it("standardizes Bates range display format via formatBatesRange", () => {
+    expect(formatBatesRange("SMITH-0001", "SMITH-0016")).toBe(
+      "SMITH-0001 – SMITH-0016",
+    );
+    expect(formatBatesRange("SMITH-0001", "SMITH-0001")).toBe("SMITH-0001");
+    expect(formatBatesRange(null, "SMITH-0016")).toBeNull();
+  });
+
+  it("wraps long TOC exhibit titles dynamically across multiple lines, auto-paginates overflow onto TOC Page 2, and keeps link Rects aligned", async () => {
+    const singlePagePdf = await createCustomSizedPdf([[612, 792]], "LongTitle");
+    const exhibits: ExhibitItem[] = [];
+    // 13 exhibits (< 18 single-line cap) with long multi-line titles that overflow 1 TOC page
+    for (let i = 0; i < 13; i++) {
+      exhibits.push(
+        await inspectFileBytes({
+          fileName: `Long_Title_Exhibit_${i + 1}.pdf`,
+          title: `Executed Amended and Restated Master Logistics Services Agreement Schedule ${i + 1} Regarding Disputed Regional Freight Surcharges and Audit Credits`,
+          bytes: singlePagePdf,
+          mimeType: "application/pdf",
+        }),
+      );
+    }
+
+    const config = makeConfig({
+      pageSize: "LETTER",
+      includeCoverPage: true,
+      includeTableOfContents: true,
+      includeDividerSheets: true,
+    });
+    const estimate = estimateBinder(exhibits, config);
+    expect(estimate.tocPages).toBe(2);
+
+    const result = await compileExhibitBinder(exhibits, config);
+    expect(result.totalPages).toBe(estimate.totalPages);
+    expect(result.entries).toEqual(estimate.entries);
+
+    const loaded = await PDFDocument.load(result.pdfBytes);
+    const allPages = loaded.getPages();
+    const tocPage1 = allPages[1];
+    const tocPage2 = allPages[2];
+
+    const inspectTocPageLinks = (page: (typeof allPages)[number]) => {
+      const annots = page.node.lookup(PDFName.of("Annots"), PDFArray);
+      const links: Array<{ y1: number; y2: number; destRef: PDFRef }> = [];
+      for (let i = 0; i < annots.size(); i++) {
+        const dict = loaded.context.lookup(annots.get(i), PDFDict);
+        const rect = dict.lookup(PDFName.of("Rect"), PDFArray);
+        const y1 = (rect.get(1) as PDFNumber).asNumber();
+        const y2 = (rect.get(3) as PDFNumber).asNumber();
+        const dest = dict.lookup(PDFName.of("Dest"), PDFArray);
+        links.push({ y1, y2, destRef: dest.get(0) as PDFRef });
+      }
+      return links;
+    };
+
+    const page1Links = inspectTocPageLinks(tocPage1);
+    const page2Links = inspectTocPageLinks(tocPage2);
+
+    expect(page1Links.length).toBeGreaterThan(0);
+    expect(page2Links.length).toBeGreaterThan(0);
+    expect(page1Links.length + page2Links.length).toBe(exhibits.length);
+
+    // Every wrapped row must be taller than a single-line row (> 40pt) and stay above bottom safe margin (52pt)
+    for (const links of [page1Links, page2Links]) {
+      for (let i = 0; i < links.length; i++) {
+        const height = links[i].y2 - links[i].y1;
+        expect(height).toBeGreaterThan(44);
+        expect(links[i].y1).toBeGreaterThanOrEqual(52);
+        if (i > 0) {
+          // Contiguous non-overlapping vertical stacking
+          expect(Math.abs(links[i].y2 - links[i - 1].y1)).toBeLessThan(0.1);
+        }
+      }
+    }
+
+    // Verify all links point to the exact compiled exhibit start pages
+    const combinedLinks = [...page1Links, ...page2Links];
+    for (let i = 0; i < exhibits.length; i++) {
+      const expectedPage = allPages[result.entries[i].startPage - 1];
+      expect(combinedLinks[i].destRef.toString()).toBe(
+        expectedPage.ref.toString(),
       );
     }
   });

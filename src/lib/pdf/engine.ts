@@ -21,11 +21,15 @@ import {
   type ExhibitItem,
 } from "../types";
 import {
-  TOC_ENTRIES_PER_PAGE,
+  TOC_LAYOUT,
   buildOutputFileName,
+  calculateTocRowHeight,
   formatBatesNumber,
   formatExhibitLabel,
+  getTocGeometry,
+  paginateTocItems,
   sanitizePdfText,
+  wrapTextByMeasurer,
 } from "./labels";
 
 // Court-grade typography & palette
@@ -570,24 +574,48 @@ function renderCoverPage(
   );
 }
 
+interface PlannedTocRow {
+  exhibitIndex: number;
+  titleLines: string[];
+  rowHeight: number;
+}
+
+interface RenderedTocRow {
+  entry: CompiledTocEntry;
+  targetPage: PDFPage;
+  titleLines: string[];
+  rowHeight: number;
+}
+
 /**
- * Renders one paginated Table of Contents page and attaches real clickable PDF
- * Link Annotations (`/Subtype /Link`) for every exhibit row on that page.
+ * Renders one dynamically paginated Table of Contents page with full wrapped
+ * exhibit titles (no `...` truncation), dynamic row heights, and aligned
+ * clickable PDF Link Annotations (`/Subtype /Link`) for every row.
  */
 function renderTocPage(
   doc: PDFDocument,
   page: PDFPage,
   fonts: EmbeddedFonts,
   config: BinderConfig,
-  rows: Array<{ entry: CompiledTocEntry; targetPage: PDFPage }>,
+  rows: RenderedTocRow[],
   tocPageIndex: number,
   totalTocPages: number,
 ): void {
-  const pageW = page.getWidth();
   const pageH = page.getHeight();
-  const tableLeft = 44;
-  const tableRight = pageW - 44;
-  const tableW = tableRight - tableLeft;
+  const showBates = config.bates.enabled;
+  const geo = getTocGeometry(config.pageSize, showBates);
+  const {
+    tableLeft,
+    tableRight,
+    tableW,
+    colExhibitX,
+    colTitleX,
+    colPagesRight,
+    colBatesRight,
+    colPageRight,
+    titleMaxW,
+    headerBottomY,
+  } = geo;
 
   // Header caption
   let y = pageH - 54;
@@ -652,18 +680,9 @@ function renderTocPage(
     color: COLORS.navy,
   });
 
-  // Column layout
-  const showBates = config.bates.enabled;
-  const colExhibitX = tableLeft + 8;
-  const colTitleX = tableLeft + 82;
-  const colPageRight = tableRight - 8;
-  const colBatesRight = showBates ? tableRight - 46 : colPageRight;
-  const colPagesRight = showBates ? tableRight - 178 : tableRight - 54;
-  const titleMaxW = Math.max(90, colPagesRight - colTitleX - 42);
-
-  // Table header bar
+  // Table header bar (pinned to shared headerBottomY)
   const headerH = 22;
-  const headerBottom = y - 8 - headerH;
+  const headerBottom = headerBottomY;
   page.drawRectangle({
     x: tableLeft,
     y: headerBottom,
@@ -717,21 +736,20 @@ function renderTocPage(
     COLORS.white,
   );
 
-  // Render rows (up to TOC_ENTRIES_PER_PAGE = 18 rows × 30pt = 540pt)
-  const rowH = 30;
+  // Render dynamically sized wrapped rows
   let rowTop = headerBottom;
 
   for (let i = 0; i < rows.length; i++) {
-    const { entry, targetPage } = rows[i];
-    const rowBottom = rowTop - rowH;
+    const { entry, targetPage, titleLines, rowHeight } = rows[i];
+    const rowBottom = rowTop - rowHeight;
 
-    // Alternating subtle row tint
+    // Alternating subtle row tint across full dynamic row height
     if (i % 2 === 1) {
       page.drawRectangle({
         x: tableLeft,
         y: rowBottom,
         width: tableW,
-        height: rowH,
+        height: rowHeight,
         color: COLORS.softTint,
       });
     }
@@ -744,30 +762,31 @@ function renderTocPage(
       color: COLORS.subtleRule,
     });
 
-    const primaryY = rowTop - 13;
-    const secondaryY = rowBottom + 5.5;
+    const primaryY = rowTop - 13.5;
 
-    // Exhibit Label
+    // Exhibit Label (top-aligned with line 1 of wrapped title)
     page.drawText(sanitizePdfText(entry.label), {
       x: colExhibitX,
       y: primaryY,
-      size: 9.2,
+      size: TOC_LAYOUT.titleFontSize,
       font: fonts.helveticaBold,
       color: COLORS.navy,
     });
 
-    // Document Title (Line 1) & Source File Caption (Line 2)
-    page.drawText(
-      truncateText(entry.title, fonts.helveticaRegular, 9.2, titleMaxW),
-      {
+    // Document Title (fully wrapped across multiple lines, never truncated with ...)
+    for (let lineIdx = 0; lineIdx < titleLines.length; lineIdx++) {
+      const lineY = primaryY - lineIdx * TOC_LAYOUT.titleLineHeight;
+      page.drawText(titleLines[lineIdx], {
         x: colTitleX,
-        y: primaryY,
-        size: 9.2,
+        y: lineY,
+        size: TOC_LAYOUT.titleFontSize,
         font: fonts.helveticaRegular,
         color: COLORS.ink,
-      },
-    );
+      });
+    }
 
+    // Source File Caption cleanly positioned below the final wrapped title line
+    const secondaryY = rowBottom + 6;
     const fileCaption = `${entry.kind.toUpperCase()} - ${entry.fileName}`;
     page.drawText(
       truncateText(fileCaption, fonts.helveticaRegular, 7.2, titleMaxW),
@@ -821,7 +840,7 @@ function renderTocPage(
       COLORS.navyAccent,
     );
 
-    // Real clickable PDF Link Annotation pointing directly to the exhibit's first page
+    // Real clickable PDF Link Annotation aligned to the exact wrapped row bounds
     const destArray = doc.context.obj([targetPage.ref, PDFName.of("Fit")]);
     const linkAnnot = doc.context.obj({
       Type: PDFName.of("Annot"),
@@ -1095,11 +1114,30 @@ export async function compileExhibitBinder(
     ? outDoc.addPage([pageW, pageH])
     : null;
 
-  const tocPageCount = config.includeTableOfContents
-    ? Math.ceil(exhibits.length / TOC_ENTRIES_PER_PAGE)
-    : 0;
+  let plannedTocPages: PlannedTocRow[][] = [];
+  if (config.includeTableOfContents) {
+    const tocGeo = getTocGeometry(config.pageSize, config.bates.enabled);
+    const plannedRows: PlannedTocRow[] = exhibits.map((exhibit, idx) => {
+      const titleLines = wrapTextByMeasurer(
+        exhibit.title,
+        (text) =>
+          fonts.helveticaRegular.widthOfTextAtSize(
+            text,
+            TOC_LAYOUT.titleFontSize,
+          ),
+        tocGeo.titleMaxW,
+      );
+      return {
+        exhibitIndex: idx,
+        titleLines,
+        rowHeight: calculateTocRowHeight(titleLines.length),
+      };
+    });
+    plannedTocPages = paginateTocItems(plannedRows, tocGeo.availRowsHeight);
+  }
+
   const tocPages: PDFPage[] = [];
-  for (let i = 0; i < tocPageCount; i++) {
+  for (let i = 0; i < plannedTocPages.length; i++) {
     tocPages.push(outDoc.addPage([pageW, pageH]));
   }
 
@@ -1302,7 +1340,7 @@ export async function compileExhibitBinder(
     });
   }
 
-  // Populate paginated Table of Contents with clickable link annotations
+  // Populate dynamically paginated Table of Contents with clickable link annotations
   if (tocPages.length > 0) {
     emitProgress(
       onProgress,
@@ -1312,17 +1350,23 @@ export async function compileExhibitBinder(
     );
 
     for (let pageIdx = 0; pageIdx < tocPages.length; pageIdx++) {
-      const sliceStart = pageIdx * TOC_ENTRIES_PER_PAGE;
-      const slice = compiledRows.slice(
-        sliceStart,
-        sliceStart + TOC_ENTRIES_PER_PAGE,
+      const pageRows: RenderedTocRow[] = plannedTocPages[pageIdx].map(
+        (plan) => {
+          const compiled = compiledRows[plan.exhibitIndex];
+          return {
+            entry: compiled.entry,
+            targetPage: compiled.targetPage,
+            titleLines: plan.titleLines,
+            rowHeight: plan.rowHeight,
+          };
+        },
       );
       renderTocPage(
         outDoc,
         tocPages[pageIdx],
         fonts,
         config,
-        slice,
+        pageRows,
         pageIdx,
         tocPages.length,
       );

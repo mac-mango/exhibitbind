@@ -1,17 +1,217 @@
-import type {
-  BinderConfig,
-  BinderEstimate,
-  CompiledTocEntry,
-  ExhibitItem,
-  ExhibitLabelStyle,
+import {
+  PAGE_DIMENSIONS,
+  type BinderConfig,
+  type BinderEstimate,
+  type CompiledTocEntry,
+  type ExhibitItem,
+  type ExhibitLabelStyle,
+  type PageSizeKey,
 } from "../types";
 
 /**
- * Exact number of exhibit rows rendered per Table of Contents page in `engine.ts`.
- * Shared between `estimateBinder` and `compileExhibitBinder` so page counts and
- * Bates ranges always match 1-to-1.
+ * Maximum single-line exhibit rows that fit on a US Letter TOC page.
+ * Multi-line wrapped titles dynamically adjust row heights and auto-paginate
+ * across additional TOC pages via `paginateTocItems`.
  */
 export const TOC_ENTRIES_PER_PAGE = 18;
+
+/**
+ * Shared Table of Contents geometry constants used by both `estimateBinder`
+ * and `compileExhibitBinder` so TOC pagination and Bates counts always match 1-to-1.
+ */
+export const TOC_LAYOUT = {
+  tableMarginX: 44,
+  headerBottomOffset: 138,
+  bottomSafeY: 52,
+  titleFontSize: 9.2,
+  titleLineHeight: 11.8,
+  rowBasePadding: 21,
+} as const;
+
+export interface TocGeometry {
+  tableLeft: number;
+  tableRight: number;
+  tableW: number;
+  colExhibitX: number;
+  colTitleX: number;
+  colPagesRight: number;
+  colBatesRight: number;
+  colPageRight: number;
+  titleMaxW: number;
+  headerBottomY: number;
+  availRowsHeight: number;
+}
+
+export function getTocGeometry(
+  pageSize: PageSizeKey,
+  showBates: boolean,
+): TocGeometry {
+  const { width: pageW, height: pageH } = PAGE_DIMENSIONS[pageSize];
+  const tableLeft = TOC_LAYOUT.tableMarginX;
+  const tableRight = pageW - TOC_LAYOUT.tableMarginX;
+  const tableW = tableRight - tableLeft;
+
+  const colExhibitX = tableLeft + 8;
+  const colTitleX = tableLeft + 82;
+  const colPageRight = tableRight - 8;
+  const colBatesRight = showBates ? tableRight - 46 : colPageRight;
+  const colPagesRight = showBates ? tableRight - 178 : tableRight - 54;
+  const titleMaxW = Math.max(96, colPagesRight - colTitleX - 38);
+
+  const headerBottomY = pageH - TOC_LAYOUT.headerBottomOffset;
+  const availRowsHeight = Math.max(
+    120,
+    headerBottomY - TOC_LAYOUT.bottomSafeY,
+  );
+
+  return {
+    tableLeft,
+    tableRight,
+    tableW,
+    colExhibitX,
+    colTitleX,
+    colPagesRight,
+    colBatesRight,
+    colPageRight,
+    titleMaxW,
+    headerBottomY,
+    availRowsHeight,
+  };
+}
+
+/**
+ * Adobe Standard Helvetica AFM glyph widths (1/1000 em) for printable ASCII 32..126.
+ * Keeps `estimateBinder` aligned with `pdf-lib`'s `StandardFonts.Helvetica` wrapping.
+ */
+const HELVETICA_ASCII_WIDTHS: readonly number[] = [
+  278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278,
+  278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584,
+  584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556,
+  833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278,
+  278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222,
+  500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
+  500, 334, 260, 334, 584,
+];
+
+export function estimateHelveticaTextWidth(
+  text: string,
+  fontSize: number,
+): number {
+  let units = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 32 && code <= 126) {
+      units += HELVETICA_ASCII_WIDTHS[code - 32];
+    } else {
+      units += 556;
+    }
+  }
+  return (units / 1000) * fontSize;
+}
+
+/**
+ * Wraps sanitized text cleanly across multiple lines without truncation,
+ * breaking oversized single tokens only when a word exceeds `maxWidth`.
+ */
+export function wrapTextByMeasurer(
+  rawText: string,
+  measureWidth: (s: string) => number,
+  maxWidth: number,
+): string[] {
+  const safe = sanitizePdfText(rawText).trim();
+  if (!safe) return [""];
+
+  const paragraphs = safe.split("\n");
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const words = para.split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      if (lines.length > 0) lines.push("");
+      continue;
+    }
+
+    let current = "";
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (measureWidth(candidate) <= maxWidth) {
+        current = candidate;
+      } else if (!current) {
+        let slice = "";
+        for (const ch of word) {
+          const next = slice + ch;
+          if (measureWidth(next) <= maxWidth) {
+            slice = next;
+          } else {
+            if (slice) lines.push(slice);
+            slice = ch;
+          }
+        }
+        current = slice;
+      } else {
+        lines.push(current);
+        if (measureWidth(word) <= maxWidth) {
+          current = word;
+        } else {
+          let slice = "";
+          for (const ch of word) {
+            const next = slice + ch;
+            if (measureWidth(next) <= maxWidth) {
+              slice = next;
+            } else {
+              if (slice) lines.push(slice);
+              slice = ch;
+            }
+          }
+          current = slice;
+        }
+      }
+    }
+    if (current) lines.push(current);
+  }
+
+  return lines.length > 0 ? lines : [""];
+}
+
+export function calculateTocRowHeight(titleLineCount: number): number {
+  const safeLines = Math.max(1, Math.floor(titleLineCount));
+  return TOC_LAYOUT.rowBasePadding + safeLines * TOC_LAYOUT.titleLineHeight;
+}
+
+/**
+ * Greedily packs dynamically sized TOC rows onto pages without exceeding `availHeight`.
+ * Always places at least one row per page so even extraordinarily long titles terminate cleanly.
+ */
+export function paginateTocItems<T extends { rowHeight: number }>(
+  items: T[],
+  availHeight: number,
+): T[][] {
+  if (items.length === 0) return [];
+
+  const pages: T[][] = [];
+  let currentPage: T[] = [];
+  let usedHeight = 0;
+
+  for (const item of items) {
+    if (
+      currentPage.length > 0 &&
+      usedHeight + item.rowHeight > availHeight + 0.01
+    ) {
+      pages.push(currentPage);
+      currentPage = [item];
+      usedHeight = item.rowHeight;
+    } else {
+      currentPage.push(item);
+      usedHeight += item.rowHeight;
+    }
+  }
+
+  if (currentPage.length > 0) {
+    pages.push(currentPage);
+  }
+
+  return pages;
+}
 
 /**
  * Formats a 0-based exhibit index into its short tag:
@@ -67,6 +267,17 @@ export function formatBatesNumber(
   );
   const safePrefix = typeof prefix === "string" ? prefix : "";
   return `${safePrefix}${String(safeNumber).padStart(safePadding, "0")}`;
+}
+
+/**
+ * Standardizes Bates range display across the entire UI as `SMITH-0001 – SMITH-0016`.
+ */
+export function formatBatesRange(
+  start: string | null | undefined,
+  end: string | null | undefined,
+): string | null {
+  if (!start || !end) return null;
+  return start === end ? start : `${start} – ${end}`;
 }
 
 const UNICODE_REPLACEMENTS: Record<string, string> = {
@@ -224,7 +435,7 @@ export function sanitizePdfText(input: string): string {
       continue;
     }
 
-    // Attempt NFKD decomposition for Latin diacritics not directly in WinAnsi (e.g. Polish/Czech letters)
+    // Attempt NFKD decomposition for Latin diacritics not directly in WinAnsi
     const decomposed = ch.normalize("NFKD");
     let appended = false;
     for (const dch of decomposed) {
@@ -274,18 +485,29 @@ export function buildOutputFileName(config: BinderConfig): string {
 }
 
 /**
- * Computes the exact page layout, TOC entries, and Bates ranges for a binder
- * prior to (and matching 1-to-1 with) PDF compilation.
+ * Computes the exact page layout, dynamically paginated TOC page count,
+ * TOC entries, and Bates ranges for a binder prior to PDF compilation.
  */
 export function estimateBinder(
   exhibits: Pick<ExhibitItem, "id" | "title" | "fileName" | "kind" | "pageCount">[],
   config: BinderConfig,
 ): BinderEstimate {
   const coverPages = config.includeCoverPage ? 1 : 0;
-  const tocPages =
-    config.includeTableOfContents && exhibits.length > 0
-      ? Math.ceil(exhibits.length / TOC_ENTRIES_PER_PAGE)
-      : 0;
+
+  let tocPages = 0;
+  if (config.includeTableOfContents && exhibits.length > 0) {
+    const geo = getTocGeometry(config.pageSize, config.bates.enabled);
+    const measuredRows = exhibits.map((ex) => {
+      const lines = wrapTextByMeasurer(
+        ex.title,
+        (s) => estimateHelveticaTextWidth(s, TOC_LAYOUT.titleFontSize),
+        geo.titleMaxW,
+      );
+      return { rowHeight: calculateTocRowHeight(lines.length) };
+    });
+    tocPages = paginateTocItems(measuredRows, geo.availRowsHeight).length;
+  }
+
   const frontMatterPages = coverPages + tocPages;
 
   const batesEnabled = config.bates.enabled;

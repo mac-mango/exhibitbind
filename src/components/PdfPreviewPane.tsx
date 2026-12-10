@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -15,6 +15,8 @@ import {
   Maximize2,
   Minimize2,
   RefreshCw,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import type {
   BinderConfig,
@@ -25,6 +27,7 @@ import type {
 } from "@/lib/types";
 import {
   buildOutputFileName,
+  formatBatesRange,
   formatExhibitShortTag,
   formatFileSize,
 } from "@/lib/pdf";
@@ -41,6 +44,7 @@ interface PdfPreviewPaneProps {
   estimate: BinderEstimate;
   compileResult: CompileResult | null;
   compiledMeta: CompiledSnapshotMeta | null;
+  compileVersion: number;
   pdfBlobUrl: string | null;
   isDirty: boolean;
   isCompiling: boolean;
@@ -49,11 +53,92 @@ interface PdfPreviewPaneProps {
   onDownload: () => void;
 }
 
+interface PdfJsViewport {
+  width: number;
+  height: number;
+  convertToViewportRectangle: (
+    rect: [number, number, number, number],
+  ) => [number, number, number, number];
+}
+
+interface PdfJsAnnotation {
+  subtype?: string;
+  dest?: unknown;
+  rect?: [number, number, number, number];
+}
+
+interface PdfJsRenderTask {
+  promise: Promise<void>;
+  cancel: () => void;
+}
+
+interface PdfJsPage {
+  getViewport: (params: { scale: number }) => PdfJsViewport;
+  render: (params: {
+    canvas?: HTMLCanvasElement;
+    canvasContext?: CanvasRenderingContext2D | null;
+    viewport: PdfJsViewport;
+    transform?: number[];
+  }) => PdfJsRenderTask;
+  getAnnotations: () => Promise<PdfJsAnnotation[]>;
+}
+
+interface PdfJsDoc {
+  numPages: number;
+  getPage: (pageNum: number) => Promise<PdfJsPage>;
+  getPageIndex: (ref: unknown) => Promise<number>;
+  destroy?: () => Promise<void>;
+  loadingTask?: { destroy: () => Promise<void> };
+}
+
+interface PdfJsLoadingTask {
+  promise: Promise<PdfJsDoc>;
+  destroy: () => Promise<void>;
+}
+
+interface PdfJsModule {
+  GlobalWorkerOptions: { workerSrc: string };
+  getDocument: (params: { data: Uint8Array }) => PdfJsLoadingTask;
+}
+
+interface CanvasLinkHotspot {
+  id: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  targetPage: number;
+}
+
+const ZOOM_MIN = 0.75;
+const ZOOM_MAX = 1.75;
+const ZOOM_STEP = 0.15;
+
+let cachedPdfJsModulePromise: Promise<PdfJsModule> | null = null;
+
+function loadLocalPdfJs(): Promise<PdfJsModule> {
+  if (!cachedPdfJsModulePromise) {
+    const runtimeImport = new Function(
+      "url",
+      "return import(url);",
+    ) as (url: string) => Promise<PdfJsModule>;
+
+    cachedPdfJsModulePromise = runtimeImport("/pdfjs/pdf.min.mjs").then(
+      (mod) => {
+        mod.GlobalWorkerOptions.workerSrc = "/pdfjs/pdf.worker.min.mjs";
+        return mod;
+      },
+    );
+  }
+  return cachedPdfJsModulePromise;
+}
+
 export function PdfPreviewPane({
   config,
   estimate,
   compileResult,
   compiledMeta,
+  compileVersion,
   pdfBlobUrl,
   isDirty,
   isCompiling,
@@ -61,34 +146,55 @@ export function PdfPreviewPane({
   onCompile,
   onDownload,
 }: PdfPreviewPaneProps) {
+  // Page navigation is keyed to `compileVersion`, so starting a recompile
+  // immediately resets the active Jump button highlight back to Page 1.
   const [pageState, setPageState] = useState<{
-    blobUrl: string | null;
+    version: number;
     page: number;
-    jumpToken: number;
   }>({
-    blobUrl: null,
+    version: compileVersion,
     page: 1,
-    jumpToken: 0,
   });
+  const [zoom, setZoom] = useState(1.0);
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const totalPagesToDisplay = compileResult?.totalPages ?? 0;
+  const [loadedDocState, setLoadedDocState] = useState<{
+    bytes: Uint8Array;
+    doc: PdfJsDoc | null;
+    numPages: number;
+    failed: boolean;
+    docSeq: number;
+  } | null>(null);
+  const [hasPaintedOnce, setHasPaintedOnce] = useState(false);
+  const [renderFailedSeq, setRenderFailedSeq] = useState<number | null>(null);
+  const [hotspots, setHotspots] = useState<CanvasLinkHotspot[]>([]);
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const renderTaskRef = useRef<PdfJsRenderTask | null>(null);
+  const docSeqRef = useRef(0);
+
+  const pdfBytes = compileResult?.pdfBytes ?? null;
+  const isCurrentBytesLoaded =
+    pdfBytes !== null && loadedDocState?.bytes === pdfBytes;
+  const pdfDoc = isCurrentBytesLoaded ? loadedDocState.doc : null;
+  const numPages = isCurrentBytesLoaded ? loadedDocState.numPages : 0;
+  const currentDocSeq = isCurrentBytesLoaded ? loadedDocState.docSeq : 0;
+  const pdfJsFailed =
+    (isCurrentBytesLoaded && loadedDocState.failed) ||
+    (currentDocSeq > 0 && renderFailedSeq === currentDocSeq);
+
+  const totalPagesToDisplay = numPages || compileResult?.totalPages || 0;
+  const rawActivePage =
+    pageState.version === compileVersion ? pageState.page : 1;
   const activePage =
     totalPagesToDisplay > 0
-      ? pageState.blobUrl === pdfBlobUrl
-        ? Math.min(Math.max(1, pageState.page), totalPagesToDisplay)
-        : 1
+      ? Math.min(Math.max(1, rawActivePage), totalPagesToDisplay)
       : 1;
-  const jumpToken = pageState.blobUrl === pdfBlobUrl ? pageState.jumpToken : 0;
 
   const navigateToPage = (targetPage: number) => {
     if (totalPagesToDisplay <= 0) return;
     const clamped = Math.min(Math.max(1, targetPage), totalPagesToDisplay);
-    setPageState((prev) => ({
-      blobUrl: pdfBlobUrl,
-      page: clamped,
-      jumpToken: prev.jumpToken + 1,
-    }));
+    setPageState({ version: compileVersion, page: clamped });
   };
 
   // Close full-screen modal on Escape
@@ -102,6 +208,202 @@ export function PdfPreviewPane({
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [isExpanded]);
+
+  // Load compiled PDF bytes locally using /pdfjs/pdf.min.mjs (zero external CDNs)
+  useEffect(() => {
+    if (!pdfBytes) return;
+
+    let cancelled = false;
+    let loadingTask: PdfJsLoadingTask | null = null;
+    const seq = ++docSeqRef.current;
+
+    (async () => {
+      try {
+        const pdfjsLib = await loadLocalPdfJs();
+        if (cancelled) return;
+
+        loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
+        const doc = await loadingTask.promise;
+
+        if (cancelled) {
+          await loadingTask.destroy();
+          return;
+        }
+
+        setLoadedDocState({
+          bytes: pdfBytes,
+          doc,
+          numPages: doc.numPages,
+          failed: false,
+          docSeq: seq,
+        });
+      } catch (err) {
+        if (!cancelled) {
+          console.error(
+            "Local pdf.js canvas preview failed; falling back to native viewer:",
+            err,
+          );
+          setLoadedDocState({
+            bytes: pdfBytes,
+            doc: null,
+            numPages: 0,
+            failed: true,
+            docSeq: seq,
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        renderTaskRef.current = null;
+      }
+      if (loadingTask) {
+        void loadingTask.destroy();
+      }
+    };
+  }, [pdfBytes]);
+
+  // Double-buffered HiDPI canvas rendering: keeps previous page painted
+  // untouched until the new page finishes rendering -> ZERO dark flash.
+  useEffect(() => {
+    if (!pdfDoc || pdfJsFailed) return;
+
+    let cancelled = false;
+    const targetPage = Math.min(Math.max(1, activePage), pdfDoc.numPages);
+    const docSeqSnapshot = currentDocSeq;
+
+    const renderPage = async () => {
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        renderTaskRef.current = null;
+      }
+
+      try {
+        const page = await pdfDoc.getPage(targetPage);
+        if (cancelled) return;
+
+        const baseViewport = page.getViewport({ scale: 1 });
+        const targetCssWidth = (isExpanded ? 760 : 600) * zoom;
+        const cssScale = targetCssWidth / baseViewport.width;
+        const viewport = page.getViewport({ scale: cssScale });
+        const outputScale = Math.min(window.devicePixelRatio || 1, 2);
+
+        // Render offscreen so the visible canvas never blanks or flashes
+        const buffer = document.createElement("canvas");
+        buffer.width = Math.floor(viewport.width * outputScale);
+        buffer.height = Math.floor(viewport.height * outputScale);
+
+        const bufferCtx = buffer.getContext("2d");
+        const renderTask = page.render({
+          canvas: buffer,
+          canvasContext: bufferCtx,
+          viewport,
+          transform:
+            outputScale !== 1
+              ? [outputScale, 0, 0, outputScale, 0, 0]
+              : undefined,
+        });
+
+        renderTaskRef.current = renderTask;
+        await renderTask.promise;
+
+        if (cancelled || !canvasRef.current) return;
+
+        const visibleCanvas = canvasRef.current;
+        const cssW = Math.floor(viewport.width);
+        const cssH = Math.floor(viewport.height);
+        visibleCanvas.width = buffer.width;
+        visibleCanvas.height = buffer.height;
+        visibleCanvas.style.width = `${cssW}px`;
+        visibleCanvas.style.height = `${cssH}px`;
+
+        const visibleCtx = visibleCanvas.getContext("2d");
+        if (visibleCtx) {
+          visibleCtx.drawImage(buffer, 0, 0);
+        }
+
+        renderTaskRef.current = null;
+        setHasPaintedOnce(true);
+
+        // Resolve interactive clickable PDF /Link annotations (e.g. TOC rows)
+        const annots = await page.getAnnotations();
+        if (cancelled) return;
+
+        const resolvedHotspots: CanvasLinkHotspot[] = [];
+        for (let i = 0; i < annots.length; i++) {
+          const annot = annots[i];
+          if (
+            annot.subtype !== "Link" ||
+            !annot.rect ||
+            !Array.isArray(annot.dest) ||
+            annot.dest.length === 0
+          ) {
+            continue;
+          }
+          try {
+            const pageIndex = await pdfDoc.getPageIndex(annot.dest[0]);
+            const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(
+              annot.rect,
+            );
+            const left = Math.min(x1, x2);
+            const top = Math.min(y1, y2);
+            const width = Math.abs(x2 - x1);
+            const height = Math.abs(y2 - y1);
+            if (width > 2 && height > 2) {
+              resolvedHotspots.push({
+                id: `${targetPage}-${i}`,
+                left,
+                top,
+                width,
+                height,
+                targetPage: pageIndex + 1,
+              });
+            }
+          } catch {
+            // Skip external or non-page link destinations
+          }
+        }
+        if (!cancelled) {
+          setHotspots(resolvedHotspots);
+        }
+      } catch (err) {
+        const errorName =
+          err && typeof err === "object" && "name" in err
+            ? String((err as { name?: unknown }).name)
+            : "";
+        if (errorName === "RenderingCancelledException" || cancelled) {
+          return;
+        }
+        console.error("Failed to render PDF page on canvas:", err);
+        setRenderFailedSeq(docSeqSnapshot);
+      }
+    };
+
+    void renderPage();
+
+    return () => {
+      cancelled = true;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        renderTaskRef.current = null;
+      }
+    };
+  }, [pdfDoc, activePage, zoom, isExpanded, pdfJsFailed, currentDocSeq]);
 
   const breakdownParts = useMemo(() => {
     const parts: string[] = [];
@@ -142,10 +444,14 @@ export function PdfPreviewPane({
 
   const displayFileName =
     compileResult?.fileName ?? buildOutputFileName(config);
-
-  const iframeSrc = pdfBlobUrl
-    ? `${pdfBlobUrl}#page=${activePage}&navpanes=1&view=FitH`
-    : null;
+  const projectedBatesDisplay = formatBatesRange(
+    estimate.batesStart,
+    estimate.batesEnd,
+  );
+  const compiledBatesDisplay = formatBatesRange(
+    compileResult?.batesStart,
+    compileResult?.batesEnd,
+  );
 
   return (
     <section
@@ -262,13 +568,10 @@ export function PdfPreviewPane({
             </span>
             <p
               id="estimate-bates-range"
+              title={projectedBatesDisplay ?? "Bates Stamping Disabled"}
               className="mt-0.5 font-mono text-sm font-semibold text-[#1B365D] truncate"
             >
-              {estimate.batesStart && estimate.batesEnd
-                ? estimate.batesStart === estimate.batesEnd
-                  ? estimate.batesStart
-                  : `${estimate.batesStart} → ${estimate.batesEnd}`
-                : "Bates Stamping Disabled"}
+              {projectedBatesDisplay ?? "Bates Stamping Disabled"}
             </p>
             <p className="mt-0.5 text-[11px] text-[#64748B]">
               {config.bates.enabled
@@ -352,7 +655,7 @@ export function PdfPreviewPane({
       </div>
 
       {/* PDF Viewer Area (Inline or Full-Screen Modal) */}
-      {!compileResult || !iframeSrc ? (
+      {!compileResult ? (
         <div className="flex flex-col items-center justify-center bg-[#F8F7F4] px-6 py-12 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#E2E6EC] bg-white text-[#1B365D] shadow-2xs">
             <Eye className="h-5 w-5" />
@@ -427,8 +730,50 @@ export function PdfPreviewPane({
                 )}
               </div>
 
-              {/* Open in New Tab + Expand */}
+              {/* Zoom + Open in New Tab + Expand */}
               <div className="flex items-center gap-1.5">
+                {!pdfJsFailed && (
+                  <div className="inline-flex items-center rounded-md border border-[#E2E6EC] bg-[#F8F7F4] p-0.5">
+                    <button
+                      id="preview-zoom-out"
+                      type="button"
+                      disabled={zoom <= ZOOM_MIN}
+                      onClick={() =>
+                        setZoom((z) =>
+                          Math.max(
+                            ZOOM_MIN,
+                            Number((z - ZOOM_STEP).toFixed(2)),
+                          ),
+                        )
+                      }
+                      aria-label="Zoom out"
+                      className="flex h-7 w-7 items-center justify-center rounded text-[#334155] hover:bg-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <ZoomOut className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="min-w-[44px] text-center font-mono text-[11px] font-medium text-[#334155]">
+                      {Math.round(zoom * 100)}%
+                    </span>
+                    <button
+                      id="preview-zoom-in"
+                      type="button"
+                      disabled={zoom >= ZOOM_MAX}
+                      onClick={() =>
+                        setZoom((z) =>
+                          Math.min(
+                            ZOOM_MAX,
+                            Number((z + ZOOM_STEP).toFixed(2)),
+                          ),
+                        )
+                      }
+                      aria-label="Zoom in"
+                      className="flex h-7 w-7 items-center justify-center rounded text-[#334155] hover:bg-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 {pdfBlobUrl && (
                   <a
                     id="preview-open-native"
@@ -539,33 +884,79 @@ export function PdfPreviewPane({
               })}
             </div>
 
-            {/* Embedded Native PDF Preview (preserves clickable TOC links & PDF bookmarks) */}
-            <div
-              id="pdf-viewer-container"
-              className={
-                isExpanded
-                  ? "relative flex-1 bg-[#E5E7EB]"
-                  : "relative h-[680px] bg-[#E5E7EB]"
-              }
-            >
-              <iframe
-                key={`${pdfBlobUrl}-p${activePage}-t${jumpToken}`}
-                src={iframeSrc}
-                className="h-full w-full border-0 bg-[#525659]"
-                title="Compiled Exhibit Binder PDF"
-              />
-            </div>
+            {/* Smooth Flash-Free Double-Buffered Canvas Preview (with native iframe fallback) */}
+            {pdfJsFailed && pdfBlobUrl ? (
+              <div
+                id="pdf-viewer-container"
+                className={
+                  isExpanded
+                    ? "relative flex-1 bg-[#E5E7EB]"
+                    : "relative h-[680px] bg-[#E5E7EB]"
+                }
+              >
+                <iframe
+                  key={`${pdfBlobUrl}-p${activePage}`}
+                  src={`${pdfBlobUrl}#page=${activePage}&navpanes=1&view=FitH`}
+                  className="h-full w-full border-0 bg-white"
+                  title="Compiled Exhibit Binder PDF"
+                />
+              </div>
+            ) : (
+              <div
+                id="pdf-canvas-viewport"
+                className={`relative flex justify-center overflow-auto bg-[#E5E7EB] p-5 sm:p-8 ${
+                  isExpanded ? "flex-1" : "min-h-[540px] max-h-[760px]"
+                }`}
+              >
+                {!hasPaintedOnce && (
+                  <div className="flex flex-col items-center justify-center py-24 text-sm text-[#475569]">
+                    <Loader2 className="h-6 w-6 animate-spin text-[#1B365D]" />
+                    <span className="mt-2 font-medium">
+                      Rendering PDF pages locally...
+                    </span>
+                  </div>
+                )}
+
+                <div
+                  className={`relative inline-block self-start ${
+                    hasPaintedOnce ? "block" : "hidden"
+                  }`}
+                >
+                  <canvas
+                    ref={canvasRef}
+                    id="pdf-preview-canvas"
+                    className="block rounded-[2px] bg-white shadow-[0_12px_32px_rgba(15,23,42,0.18)] ring-1 ring-[#0F172A]/8"
+                  />
+
+                  {/* Interactive clickable PDF link overlays (e.g. clickable TOC rows) */}
+                  {hotspots.map((spot) => (
+                    <button
+                      key={spot.id}
+                      type="button"
+                      onClick={() => navigateToPage(spot.targetPage)}
+                      aria-label={`Jump to page ${spot.targetPage}`}
+                      title={`Jump to page ${spot.targetPage}`}
+                      style={{
+                        left: `${spot.left}px`,
+                        top: `${spot.top}px`,
+                        width: `${spot.width}px`,
+                        height: `${spot.height}px`,
+                      }}
+                      className="absolute rounded-[2px] transition-colors hover:bg-[#1B365D]/8 focus-visible:outline-2 focus-visible:outline-[#1B365D] cursor-pointer"
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E6EC] bg-[#FCFBF9] px-3.5 py-2 text-[11px] text-[#64748B]">
               <span>
-                Includes clickable Table of Contents links and PDF sidebar
-                bookmarks.
+                Click any row on the Table of Contents page or use the Jump bar
+                to navigate smoothly.
               </span>
               <span className="font-mono text-[#475569]">
                 {config.pageSize === "LETTER" ? "US Letter (8.5×11)" : "A4"}
-                {compileResult.batesStart && compileResult.batesEnd
-                  ? ` · ${compileResult.batesStart} – ${compileResult.batesEnd}`
-                  : ""}
+                {compiledBatesDisplay ? ` · ${compiledBatesDisplay}` : ""}
               </span>
             </div>
           </div>
