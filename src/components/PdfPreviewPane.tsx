@@ -56,9 +56,6 @@ interface PdfPreviewPaneProps {
 interface PdfJsViewport {
   width: number;
   height: number;
-  convertToViewportRectangle: (
-    rect: [number, number, number, number],
-  ) => [number, number, number, number];
 }
 
 interface PdfJsAnnotation {
@@ -353,13 +350,11 @@ export function PdfPreviewPane({
           }
           try {
             const pageIndex = await pdfDoc.getPageIndex(annot.dest[0]);
-            const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(
-              annot.rect,
-            );
-            const left = Math.min(x1, x2);
-            const top = Math.min(y1, y2);
-            const width = Math.abs(x2 - x1);
-            const height = Math.abs(y2 - y1);
+            const [rx1, ry1, rx2, ry2] = annot.rect;
+            const left = Math.min(rx1, rx2) * cssScale;
+            const top = (baseViewport.height - Math.max(ry1, ry2)) * cssScale;
+            const width = Math.abs(rx2 - rx1) * cssScale;
+            const height = Math.abs(ry2 - ry1) * cssScale;
             if (width > 2 && height > 2) {
               resolvedHotspots.push({
                 id: `${targetPage}-${i}`,
