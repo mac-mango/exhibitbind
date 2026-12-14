@@ -168,6 +168,13 @@ export function Dropzone({
           Assemble court-ready exhibit binders in seconds — entirely in your browser.
         </h1>
 
+        <p
+          id="hero-trust-line"
+          className="mt-3 font-mono text-xs sm:text-[13px] font-medium tracking-wide text-[#1B365D]"
+        >
+          Zero AI • Zero Cloud Uploads • 100% Deterministic Browser PDF Engine
+        </p>
+
         <p className="mx-auto mt-3 max-w-2xl text-sm sm:text-[15px] leading-relaxed text-[#475569]">
           Combine multi-page PDFs and image scans into a single standardized filing with
           automatic exhibit dividers, a clickable Table of Contents, and sequential Bates
